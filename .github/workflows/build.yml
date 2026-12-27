@@ -56,6 +56,7 @@ jobs:
           echo "cmake=$(scripts/read-property.sh version.properties version.cmake)" >> "$GITHUB_OUTPUT"
           echo "build_tools=$(scripts/read-property.sh version.properties version.build_tools)" >> "$GITHUB_OUTPUT"
           echo "sdk_package=$(scripts/read-property.sh version.properties version.sdk_package)" >> "$GITHUB_OUTPUT"
+          echo "cmdline_tools=$(scripts/read-property.sh version.properties version.cmdline_tools)" >> "$GITHUB_OUTPUT"
 
       # Нативной сборке (WebRTC, FFmpeg, TDLib-обвязка) нужно много места.
       - name: Free disk space
@@ -73,17 +74,28 @@ jobs:
           java-version: '25'
           cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
+      # SDK ставим вручную по образцу scripts/setup-sdk.sh: сторонний
+      # setup-android@v3 внутри ставит устаревший пакет 'tools', которого
+      # больше нет в репозитории, и sdkmanager падает с exit code 1.
+      - name: Install Android SDK
+        env:
+          CMDLINE_TOOLS_VERSION: ${{ steps.versions.outputs.cmdline_tools }}
         run: |
-          yes | sdkmanager --sdk_root="$ANDROID_SDK_ROOT" --licenses >/dev/null || true
-          sdkmanager --sdk_root="$ANDROID_SDK_ROOT" \
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          curl -fL -o "$RUNNER_TEMP/cmdline-tools.zip" \
+            "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS_VERSION}_latest.zip"
+          unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$SDK_ROOT/cmdline-tools"
+          mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+          export PATH="$SDK_ROOT/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          sdkmanager --sdk_root="$SDK_ROOT" \
             "platforms;${{ steps.versions.outputs.sdk_package }}" \
             "build-tools;${{ steps.versions.outputs.build_tools }}" \
             "cmake;${{ steps.versions.outputs.cmake }}" \
             "ndk;${{ steps.versions.outputs.ndk }}"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
       # TGX ожидает rustup home с тулчейном из version.properties
       # (см. scripts/setup-rust.sh): rust.dir ниже указывает на ~/.rustup.
