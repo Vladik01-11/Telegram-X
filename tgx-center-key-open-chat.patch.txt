@@ -1,0 +1,329 @@
+diff --git a/app/src/main/java/org/thunderdog/challegram/component/dialogs/ChatView.java b/app/src/main/java/org/thunderdog/challegram/component/dialogs/ChatView.java
+index 68cb1a2..f49d0e4 100644
+--- a/app/src/main/java/org/thunderdog/challegram/component/dialogs/ChatView.java
++++ b/app/src/main/java/org/thunderdog/challegram/component/dialogs/ChatView.java
+@@ -210,6 +210,22 @@ public class ChatView extends BaseView implements TdlibSettingsManager.Preferenc
+     this.isSelected.setValue(isSelected, animated);
+   }
+ 
++  // Highlighted row for keyboard / D-pad navigation: the row that will be
++  // opened when the center (confirm) key is pressed. Managed by
++  // ChatsController, re-applied on every bind.
++  private boolean keyboardHighlighted;
++
++  public void setKeyboardHighlighted (boolean keyboardHighlighted) {
++    if (this.keyboardHighlighted != keyboardHighlighted) {
++      this.keyboardHighlighted = keyboardHighlighted;
++      invalidate();
++    }
++  }
++
++  public boolean isKeyboardHighlighted () {
++    return keyboardHighlighted;
++  }
++
+   public void setAnimationsDisabled (boolean disabled) {
+     avatarReceiver.setAnimationDisabled(disabled);
+     textMediaReceiver.setAnimationDisabled(disabled);
+@@ -360,6 +376,9 @@ public class ChatView extends BaseView implements TdlibSettingsManager.Preferenc
+ 
+   public void setChat (TGChat chat) {
+     if (this.chat != chat) {
++      // A recycled view must not keep the previous chat's keyboard highlight;
++      // ChatsController re-applies it right after binding when needed.
++      this.keyboardHighlighted = false;
+       if (this.chat != null) {
+         this.chat.detachFromView(this);
+         if (this.chat.isArchive()) {
+@@ -588,6 +607,11 @@ public class ChatView extends BaseView implements TdlibSettingsManager.Preferenc
+       c.drawColor(ColorUtils.alphaColor(.8f, Theme.fillingColor()));
+     }
+ 
++    if (keyboardHighlighted) {
++      c.drawRect(0, 0, viewWidth, getMeasuredHeight(),
++        Paints.fillingPaint(ColorUtils.alphaColor(.16f, Theme.progressColor())));
++    }
++
+     c.drawText(chat.getTime(), (rtl ? viewWidth - chat.getTimeLeft() - chat.getTimeWidth() : chat.getTimeLeft()), getTitleTop(chatListMode), timePaint);
+ 
+     Text title = chat.getTitle();
+diff --git a/app/src/main/java/org/thunderdog/challegram/component/dialogs/ChatsAdapter.java b/app/src/main/java/org/thunderdog/challegram/component/dialogs/ChatsAdapter.java
+index 952634d..33cf842 100644
+--- a/app/src/main/java/org/thunderdog/challegram/component/dialogs/ChatsAdapter.java
++++ b/app/src/main/java/org/thunderdog/challegram/component/dialogs/ChatsAdapter.java
+@@ -188,6 +188,7 @@ public class ChatsAdapter extends RecyclerView.Adapter<ChatsViewHolder> {
+         TGChat currentChat = getChatByItemPosition(position);
+         TGChat nextChat = getChatByItemPosition(position + 1);
+         holder.setChat(currentChat, false, nextChat != null && currentChat.isPinnedOrSpecial() && !nextChat.isPinnedOrSpecial(), context.isChatSelected(currentChat));
++        ((ChatView) holder.itemView).setKeyboardHighlighted(context.isKeyboardFocusedChat(currentChat));
+         break;
+       }
+       case VIEW_TYPE_INFO: {
+diff --git a/app/src/main/java/org/thunderdog/challegram/ui/ChatsController.java b/app/src/main/java/org/thunderdog/challegram/ui/ChatsController.java
+index 07b5d05..34d69bb 100644
+--- a/app/src/main/java/org/thunderdog/challegram/ui/ChatsController.java
++++ b/app/src/main/java/org/thunderdog/challegram/ui/ChatsController.java
+@@ -26,9 +26,11 @@ import android.os.SystemClock;
+ import android.text.SpannableStringBuilder;
+ import android.util.SparseIntArray;
+ import android.view.Gravity;
++import android.view.KeyEvent;
+ import android.view.MotionEvent;
+ import android.view.View;
+ import android.view.ViewGroup;
++import android.widget.EditText;
+ import android.widget.LinearLayout;
+ import android.widget.Toast;
+ 
+@@ -502,6 +504,15 @@ public class ChatsController extends TelegramViewController<ChatsController.Argu
+       chatsView.setVerticalScrollBarEnabled(false);
+     }
+     chatsView.setHasFixedSize(true);
++    // When the list itself holds focus (e.g. D-pad navigation), key events
++    // are delivered to it instead of the activity: route them through the
++    // same handlers that BaseActivity.KeyEventListener receives.
++    chatsView.setOnKeyListener((v, keyCode, event) -> {
++      if (event.getAction() == KeyEvent.ACTION_DOWN) {
++        return onKeyDown(keyCode, event);
++      }
++      return event.getAction() == KeyEvent.ACTION_UP && onKeyUp(keyCode, event);
++    });
+     chatsView.addItemDecoration(new ChatPinSeparatorDecoration(this));
+     ViewSupport.setThemedBackground(chatsView, ColorId.filling, this);
+ 
+@@ -2172,6 +2183,235 @@ public class ChatsController extends TelegramViewController<ChatsController.Argu
+     }
+   }
+ 
++  // Keyboard / D-pad navigation.
++  //
++  // The center ("confirm") key opens the highlighted chat exactly like a
++  // tap on it: DPAD_CENTER on TV remotes and old phones with a D-pad,
++  // ENTER / numpad ENTER on physical keyboards, BUTTON_A on gamepads.
++  // DPAD_UP / DPAD_DOWN move the highlight, PAGE_UP / PAGE_DOWN move it
++  // by a screenful, MOVE_HOME / MOVE_END jump to the first / last chat.
++  // The first confirm press with nothing highlighted yet opens the first
++  // visible chat. Highlighted state is tracked by chat id, so it follows
++  // the chat across insertions/removals and survives opening the chat
++  // and coming back with the back key.
++
++  private long keyboardFocusedChatId;
++  private boolean keyboardFocusEngaged;
++
++  public boolean isKeyboardFocusedChat (@Nullable TGChat chat) {
++    return keyboardFocusEngaged && chat != null && chat.getChatId() == keyboardFocusedChatId;
++  }
++
++  public int getKeyboardFocusedPosition () {
++    if (!keyboardFocusEngaged || adapter == null) {
++      return RecyclerView.NO_POSITION;
++    }
++    // The archive row is a pseudo-chat with id 0, which
++    // ChatsAdapter.findChatItemPosition() intentionally skips.
++    return keyboardFocusedChatId != 0
++      ? adapter.findChatItemPosition(keyboardFocusedChatId)
++      : adapter.getArchiveItemPosition();
++  }
++
++  private boolean canNavigateChatsWithKeyboard () {
++    return chatsView != null && adapter != null && !isDestroyed() && adapter.hasChats()
++      && !inSearchMode() && (parentController == null || !parentController.inSearchMode());
++  }
++
++  private boolean isTextFieldFocused () {
++    return context() != null && context().getCurrentFocus() instanceof EditText;
++  }
++
++  private static boolean isChatConfirmKey (int keyCode) {
++    switch (keyCode) {
++      case KeyEvent.KEYCODE_DPAD_CENTER:
++      case KeyEvent.KEYCODE_ENTER:
++      case KeyEvent.KEYCODE_NUMPAD_ENTER:
++      case KeyEvent.KEYCODE_BUTTON_A:
++        return true;
++      default:
++        return false;
++    }
++  }
++
++  private static boolean isChatNavigationKey (int keyCode) {
++    switch (keyCode) {
++      case KeyEvent.KEYCODE_DPAD_UP:
++      case KeyEvent.KEYCODE_DPAD_DOWN:
++      case KeyEvent.KEYCODE_PAGE_UP:
++      case KeyEvent.KEYCODE_PAGE_DOWN:
++      case KeyEvent.KEYCODE_MOVE_HOME:
++      case KeyEvent.KEYCODE_MOVE_END:
++        return true;
++      default:
++        return false;
++    }
++  }
++
++  @Override
++  public boolean onKeyDown (int keyCode, KeyEvent event) {
++    if (!canNavigateChatsWithKeyboard()) {
++      return super.onKeyDown(keyCode, event);
++    }
++    if (isChatConfirmKey(keyCode)) {
++      // While a text field (e.g. the search field) has focus, the center
++      // key belongs to the field, not to the chat list.
++      if (isTextFieldFocused()) {
++        return super.onKeyDown(keyCode, event);
++      }
++      if (event.getRepeatCount() == 0) {
++        openKeyboardFocusedChat();
++      }
++      return true;
++    }
++    if (isChatNavigationKey(keyCode)) {
++      return moveKeyboardFocus(keyCode) || super.onKeyDown(keyCode, event);
++    }
++    return super.onKeyDown(keyCode, event);
++  }
++
++  @Override
++  public boolean onKeyUp (int keyCode, KeyEvent event) {
++    if (canNavigateChatsWithKeyboard()
++      && (isChatNavigationKey(keyCode) || (isChatConfirmKey(keyCode) && !isTextFieldFocused()))) {
++      return true;
++    }
++    return super.onKeyUp(keyCode, event);
++  }
++
++  private LinearLayoutManager chatsLayoutManager () {
++    return chatsView != null && chatsView.getLayoutManager() instanceof LinearLayoutManager
++      ? (LinearLayoutManager) chatsView.getLayoutManager() : null;
++  }
++
++  private boolean moveKeyboardFocus (int keyCode) {
++    LinearLayoutManager manager = chatsLayoutManager();
++    if (manager == null) {
++      return false;
++    }
++    int firstPosition = adapter.getFirstChatItemPosition();
++    int lastPosition = adapter.getLastChatItemPosition();
++    if (firstPosition == RecyclerView.NO_POSITION || lastPosition == RecyclerView.NO_POSITION) {
++      return false;
++    }
++    int currentPosition = getKeyboardFocusedPosition();
++    int targetPosition;
++    switch (keyCode) {
++      case KeyEvent.KEYCODE_MOVE_HOME:
++        targetPosition = firstPosition;
++        break;
++      case KeyEvent.KEYCODE_MOVE_END:
++        targetPosition = lastPosition;
++        break;
++      case KeyEvent.KEYCODE_PAGE_UP:
++      case KeyEvent.KEYCODE_PAGE_DOWN: {
++        int pageSize = Math.max(1, manager.findLastVisibleItemPosition() - manager.findFirstVisibleItemPosition());
++        int delta = pageSize * (keyCode == KeyEvent.KEYCODE_PAGE_DOWN ? 1 : -1);
++        targetPosition = currentPosition == RecyclerView.NO_POSITION
++          ? (delta > 0 ? firstPosition : lastPosition)
++          : clampChatPosition(currentPosition + delta, firstPosition, lastPosition);
++        break;
++      }
++      default: { // DPAD_UP / DPAD_DOWN
++        int delta = keyCode == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1;
++        targetPosition = currentPosition == RecyclerView.NO_POSITION
++          ? getFirstVisibleChatPosition(manager, firstPosition, lastPosition)
++          : clampChatPosition(currentPosition + delta, firstPosition, lastPosition);
++        break;
++      }
++    }
++    setKeyboardFocusedChat(targetPosition);
++    ensureChatPositionVisible(manager, targetPosition);
++    return true;
++  }
++
++  private static int clampChatPosition (int position, int firstPosition, int lastPosition) {
++    return Math.max(firstPosition, Math.min(lastPosition, position));
++  }
++
++  private int getFirstVisibleChatPosition (LinearLayoutManager manager, int firstPosition, int lastPosition) {
++    int firstVisiblePosition = manager.findFirstVisibleItemPosition();
++    return firstVisiblePosition == RecyclerView.NO_POSITION
++      ? firstPosition
++      : clampChatPosition(firstVisiblePosition, firstPosition, lastPosition);
++  }
++
++  private void setKeyboardFocusedChat (int itemPosition) {
++    TGChat chat = adapter.getChatByItemPosition(itemPosition);
++    if (chat == null) {
++      return;
++    }
++    int previousPosition = getKeyboardFocusedPosition();
++    if (previousPosition != RecyclerView.NO_POSITION && previousPosition != itemPosition
++      && chatsView.getLayoutManager() != null) {
++      View previousView = chatsView.getLayoutManager().findViewByPosition(previousPosition);
++      if (previousView instanceof ChatView) {
++        ((ChatView) previousView).setKeyboardHighlighted(false);
++      }
++    }
++    keyboardFocusedChatId = chat.getChatId();
++    keyboardFocusEngaged = true;
++    if (chatsView.getLayoutManager() != null) {
++      View view = chatsView.getLayoutManager().findViewByPosition(itemPosition);
++      if (view instanceof ChatView) {
++        ((ChatView) view).setKeyboardHighlighted(true);
++      }
++    }
++  }
++
++  private void ensureChatPositionVisible (LinearLayoutManager manager, int itemPosition) {
++    View view = manager.findViewByPosition(itemPosition);
++    boolean isVisible = view != null
++      && manager.getDecoratedTop(view) >= 0
++      && manager.getDecoratedBottom(view) <= chatsView.getHeight();
++    if (!isVisible) {
++      manager.scrollToPosition(itemPosition);
++    }
++  }
++
++  private boolean openKeyboardFocusedChat () {
++    LinearLayoutManager manager = chatsLayoutManager();
++    if (manager == null) {
++      return false;
++    }
++    int itemPosition = getKeyboardFocusedPosition();
++    if (itemPosition == RecyclerView.NO_POSITION) {
++      int firstPosition = adapter.getFirstChatItemPosition();
++      int lastPosition = adapter.getLastChatItemPosition();
++      if (firstPosition == RecyclerView.NO_POSITION || lastPosition == RecyclerView.NO_POSITION) {
++        return false;
++      }
++      itemPosition = getFirstVisibleChatPosition(manager, firstPosition, lastPosition);
++      setKeyboardFocusedChat(itemPosition);
++    }
++    final TGChat chat = adapter.getChatByItemPosition(itemPosition);
++    if (chat == null) {
++      return false;
++    }
++    View view = manager.findViewByPosition(itemPosition);
++    if (view instanceof ChatView && ((ChatView) view).getChat() == chat) {
++      onClick(view); // same path as a tap: selection mode, archive, picker, open
++      return true;
++    }
++    // The row is not laid out yet (e.g. the list is scrolled): scroll to
++    // it first, then open it once it is bound to a view.
++    ensureChatPositionVisible(manager, itemPosition);
++    final int position = itemPosition;
++    chatsView.post(() -> {
++      if (isDestroyed() || chatsLayoutManager() == null) {
++        return;
++      }
++      View boundView = chatsLayoutManager().findViewByPosition(position);
++      if (boundView instanceof ChatView) {
++        TGChat boundChat = ((ChatView) boundView).getChat();
++        if (boundChat != null && boundChat.getChatId() == chat.getChatId() && boundChat.isArchive() == chat.isArchive()) {
++          onClick(boundView);
++        }
++      }
++    });
++    return true;
++  }
++
+   @Override
+   public ForceTouchView.ActionListener onCreateActions (View v, ForceTouchView.ForceTouchContext context, IntList ids, IntList icons, StringList strings, ViewController<?> target) {
+     TGChat chat = v instanceof ChatView ? ((ChatView) v).getChat() : null;

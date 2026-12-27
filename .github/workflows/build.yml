@@ -5,9 +5,11 @@
 #   abi:    arm64 — только 64-бит ARM (быстрее всего), x64 — эмуляторы x86_64,
 #           arm — arm64 + armeabi-v7a, all — все ABI (долго).
 #
-# Необязательно: секреты репозитория TELEGRAM_API_ID / TELEGRAM_API_HASH.
-# Если не заданы, сборка использует публичные значения из local.properties.sample
-# (приложение будет с пакетом org.example.tgx, вход в Telegram — демо-ключом).
+# Обязательно: TELEGRAM_API_ID / TELEGRAM_API_HASH — как секреты репозитория
+# (Settings -> Secrets and variables -> Actions -> Secrets) или как переменные
+# репозитория (Variables). Без них workflow падает сразу, на первом шаге:
+# публичный демо-ключ из local.properties.sample Telegram банит ошибкой
+# 400 API_ID_PUBLISHED_FLOOD.
 name: Build APK
 
 on:
@@ -57,6 +59,29 @@ jobs:
           echo "build_tools=$(scripts/read-property.sh version.properties version.build_tools)" >> "$GITHUB_OUTPUT"
           echo "sdk_package=$(scripts/read-property.sh version.properties version.sdk_package)" >> "$GITHUB_OUTPUT"
           echo "cmdline_tools=$(scripts/read-property.sh version.properties version.cmdline_tools)" >> "$GITHUB_OUTPUT"
+
+      # Fail fast: без своих ключей Telegram отвечает 400 API_ID_PUBLISHED_FLOOD,
+      # поэтому проверяем сразу, а не после 30 минут нативной сборки.
+      # Поддерживаем и Secrets, и Variables — что найдётся первым.
+      - name: Check Telegram API credentials
+        env:
+          TELEGRAM_API_ID_SECRET: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_ID_VAR: ${{ vars.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH_SECRET: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_API_HASH_VAR: ${{ vars.TELEGRAM_API_HASH }}
+        run: |
+          API_ID="${TELEGRAM_API_ID_SECRET:-$TELEGRAM_API_ID_VAR}"
+          API_HASH="${TELEGRAM_API_HASH_SECRET:-$TELEGRAM_API_HASH_VAR}"
+          if [ -z "$API_ID" ] || [ -z "$API_HASH" ]; then
+            echo "::error::Telegram API credentials are not set."
+            echo "Add them in Settings -> Secrets and variables -> Actions"
+            echo "(Secrets or Variables, same repository as this workflow):"
+            echo "  TELEGRAM_API_ID"
+            echo "  TELEGRAM_API_HASH"
+            echo "Values: https://my.telegram.org/apps"
+            exit 1
+          fi
+          echo "Telegram API credentials are set."
 
       # Нативной сборке (WebRTC, FFmpeg, TDLib-обвязка) нужно много места.
       - name: Free disk space
@@ -125,22 +150,45 @@ jobs:
 
       - name: Write local.properties
         env:
-          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
-          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_API_ID_SECRET: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_ID_VAR: ${{ vars.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH_SECRET: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_API_HASH_VAR: ${{ vars.TELEGRAM_API_HASH }}
         run: |
+          API_ID="${TELEGRAM_API_ID_SECRET:-$TELEGRAM_API_ID_VAR}"
+          API_HASH="${TELEGRAM_API_HASH_SECRET:-$TELEGRAM_API_HASH_VAR}"
           {
             echo "sdk.dir=${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
             echo "rust.dir=$HOME/.rustup"
             echo "org.gradle.workers.max=4"
-            [ -n "$TELEGRAM_API_ID" ] && echo "telegram.api_id=$TELEGRAM_API_ID"
-            [ -n "$TELEGRAM_API_HASH" ] && echo "telegram.api_hash=$TELEGRAM_API_HASH"
-            true
+            echo "telegram.api_id=$API_ID"
+            echo "telegram.api_hash=$API_HASH"
           } > local.properties
-          cat local.properties
+          # Значения ключей в лог не печатаем (Variables не маскируются).
+          echo "sdk.dir=${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "rust.dir=$HOME/.rustup"
+          echo "telegram.api_id is set: $([ -n "$API_ID" ] && echo yes || echo no)"
+          echo "telegram.api_hash is set: $([ -n "$API_HASH" ] && echo yes || echo no)"
 
-      - name: Validate git setup
-        run: ./gradlew :app:validateGitSetup -Pabi=${{ inputs.abi }}
+      # Кэш нативных результатов: задачи сборки FFmpeg/libvpx/TLottie помечены
+      # @CacheableTask, а org.gradle.caching=true уже стоит в gradle.properties,
+      # поэтому Gradle build cache (~/.gradle/caches/build-cache-1) позволяет
+      # пропустить нативную сборку при неизменных входах. app/.cxx и
+      # intermediates/cmake дают инкрементальную пересборку CMake (ninja).
+      # Итог: повторные сборки после правок Java/Kotlin — минуты вместо ~30.
+      - name: Cache native build outputs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/build-cache-1
+            app/.cxx
+            app/build/intermediates/cmake
+          key: tgx-native-${{ runner.os }}-${{ inputs.flavor }}-${{ inputs.abi }}-${{ hashFiles('app/build.gradle.kts', 'buildSrc/**', 'version.properties', 'gradle.properties', 'settings.gradle.kts', 'gradle/libs.versions.toml') }}
+          restore-keys: |
+            tgx-native-${{ runner.os }}-${{ inputs.flavor }}-${{ inputs.abi }}-
 
+      # Отдельный validateGitSetup убран: он и так выполняется как зависимость
+      # сборки (preBuild), отдельный запуск только тратил ~2 минуты.
       - name: Build APK
         env:
           FLAVOR: ${{ inputs.flavor }}
