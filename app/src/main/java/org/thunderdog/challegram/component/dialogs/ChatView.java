@@ -210,6 +210,22 @@ public class ChatView extends BaseView implements TdlibSettingsManager.Preferenc
     this.isSelected.setValue(isSelected, animated);
   }
 
+  // Highlighted row for keyboard / D-pad navigation: the row that will be
+  // opened when the center (confirm) key is pressed. Managed by
+  // ChatsController, re-applied on every bind.
+  private boolean keyboardHighlighted;
+
+  public void setKeyboardHighlighted (boolean keyboardHighlighted) {
+    if (this.keyboardHighlighted != keyboardHighlighted) {
+      this.keyboardHighlighted = keyboardHighlighted;
+      invalidate();
+    }
+  }
+
+  public boolean isKeyboardHighlighted () {
+    return keyboardHighlighted;
+  }
+
   public void setAnimationsDisabled (boolean disabled) {
     avatarReceiver.setAnimationDisabled(disabled);
     textMediaReceiver.setAnimationDisabled(disabled);
@@ -360,6 +376,9 @@ public class ChatView extends BaseView implements TdlibSettingsManager.Preferenc
 
   public void setChat (TGChat chat) {
     if (this.chat != chat) {
+      // A recycled view must not keep the previous chat's keyboard highlight;
+      // ChatsController re-applies it right after binding when needed.
+      this.keyboardHighlighted = false;
       if (this.chat != null) {
         this.chat.detachFromView(this);
         if (this.chat.isArchive()) {
@@ -586,6 +605,11 @@ public class ChatView extends BaseView implements TdlibSettingsManager.Preferenc
 
     if (isDragging) {
       c.drawColor(ColorUtils.alphaColor(.8f, Theme.fillingColor()));
+    }
+
+    if (keyboardHighlighted) {
+      c.drawRect(0, 0, viewWidth, getMeasuredHeight(),
+        Paints.fillingPaint(ColorUtils.alphaColor(.16f, Theme.progressColor())));
     }
 
     c.drawText(chat.getTime(), (rtl ? viewWidth - chat.getTimeLeft() - chat.getTimeWidth() : chat.getTimeLeft()), getTitleTop(chatListMode), timePaint);

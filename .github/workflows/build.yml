@@ -1,0 +1,148 @@
+# Сборка Telegram X (debug APK) на GitHub Actions.
+#
+# Запуск: вкладка Actions -> "Build APK" -> Run workflow.
+#   flavor: nop — без Firebase/Google-сервисов (по умолчанию), latest — полная сборка.
+#   abi:    arm64 — только 64-бит ARM (быстрее всего), x64 — эмуляторы x86_64,
+#           arm — arm64 + armeabi-v7a, all — все ABI (долго).
+#
+# Необязательно: секреты репозитория TELEGRAM_API_ID / TELEGRAM_API_HASH.
+# Если не заданы, сборка использует публичные значения из local.properties.sample
+# (приложение будет с пакетом org.example.tgx, вход в Telegram — демо-ключом).
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      flavor:
+        description: "Flavor"
+        type: choice
+        options:
+          - nop
+          - latest
+        default: nop
+      abi:
+        description: "ABI (-Pabi)"
+        type: choice
+        options:
+          - arm64
+          - x64
+          - arm
+          - all
+        default: arm64
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ inputs.flavor }}, ${{ inputs.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+          fetch-depth: 1
+
+      # Версии SDK / NDK / CMake / Rust берём из version.properties,
+      # чтобы workflow не расходился с проектом при их обновлении.
+      - name: Read versions from version.properties
+        id: versions
+        run: |
+          echo "rust=$(scripts/read-property.sh version.properties version.rust)" >> "$GITHUB_OUTPUT"
+          echo "ndk=$(scripts/read-property.sh version.properties version.ndk_primary)" >> "$GITHUB_OUTPUT"
+          echo "cmake=$(scripts/read-property.sh version.properties version.cmake)" >> "$GITHUB_OUTPUT"
+          echo "build_tools=$(scripts/read-property.sh version.properties version.build_tools)" >> "$GITHUB_OUTPUT"
+          echo "sdk_package=$(scripts/read-property.sh version.properties version.sdk_package)" >> "$GITHUB_OUTPUT"
+
+      # Нативной сборке (WebRTC, FFmpeg, TDLib-обвязка) нужно много места.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet \
+                      /opt/hostedtoolcache \
+                      /usr/local/lib/android/sdk/system-images \
+                      /usr/local/lib/android/sdk/emulator || true
+          df -h
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --sdk_root="$ANDROID_SDK_ROOT" --licenses >/dev/null || true
+          sdkmanager --sdk_root="$ANDROID_SDK_ROOT" \
+            "platforms;${{ steps.versions.outputs.sdk_package }}" \
+            "build-tools;${{ steps.versions.outputs.build_tools }}" \
+            "cmake;${{ steps.versions.outputs.cmake }}" \
+            "ndk;${{ steps.versions.outputs.ndk }}"
+
+      # TGX ожидает rustup home с тулчейном из version.properties
+      # (см. scripts/setup-rust.sh): rust.dir ниже указывает на ~/.rustup.
+      - name: Install Rust ${{ steps.versions.outputs.rust }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.versions.outputs.rust }}
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+          components: rust-src
+
+      # nasm нужен только для x86/x86_64 ABI, но поставим всегда, если нет.
+      - name: Install nasm
+        run: |
+          if ! command -v nasm >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq nasm
+          fi
+
+      # Сабмодули shallow-клоном по закреплённым коммитам; LFS-объекты tdlib
+      # (libtdjni.so и openssl) checkout сам не подтягивает — пуллим отдельно,
+      # это проверяет задача validateGitSetup.
+      - name: Fetch submodules and LFS objects
+        run: |
+          git lfs install
+          git submodule update --init --recursive --depth 1
+          git -C tdlib lfs pull
+
+      - name: Write local.properties
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          {
+            echo "sdk.dir=${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+            echo "rust.dir=$HOME/.rustup"
+            echo "org.gradle.workers.max=4"
+            [ -n "$TELEGRAM_API_ID" ] && echo "telegram.api_id=$TELEGRAM_API_ID"
+            [ -n "$TELEGRAM_API_HASH" ] && echo "telegram.api_hash=$TELEGRAM_API_HASH"
+            true
+          } > local.properties
+          cat local.properties
+
+      - name: Validate git setup
+        run: ./gradlew :app:validateGitSetup -Pabi=${{ inputs.abi }}
+
+      - name: Build APK
+        env:
+          FLAVOR: ${{ inputs.flavor }}
+        run: |
+          FLAVOR_TASK="$(echo "$FLAVOR" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')"
+          ./gradlew :app:assemble${FLAVOR_TASK}Debug -Pabi=${{ inputs.abi }}
+
+      - name: Show built APKs
+        run: find app/build/outputs/apk -name '*.apk' -exec ls -lh {} \;
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgx-${{ inputs.flavor }}-${{ inputs.abi }}-debug
+          path: app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 30

@@ -188,6 +188,7 @@ public class ChatsAdapter extends RecyclerView.Adapter<ChatsViewHolder> {
         TGChat currentChat = getChatByItemPosition(position);
         TGChat nextChat = getChatByItemPosition(position + 1);
         holder.setChat(currentChat, false, nextChat != null && currentChat.isPinnedOrSpecial() && !nextChat.isPinnedOrSpecial(), context.isChatSelected(currentChat));
+        ((ChatView) holder.itemView).setKeyboardHighlighted(context.isKeyboardFocusedChat(currentChat));
         break;
       }
       case VIEW_TYPE_INFO: {
